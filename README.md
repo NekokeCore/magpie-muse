@@ -17,7 +17,6 @@
 - ✅ 服务离线时明确报错（502 + 启动指引），不假装成功、不无限等待。
 - ❌ **不自动下载/启动 muse2api（sidecar）**：muse2api 需要 Python + Chromium + 导号扩展，跨平台可靠自启做不到一晚交付，硬做就是半成品。列入后续计划（见下）。
 - ❌ 不碰 Muse Cookie：Cookie 只留在 muse2api 自己的 `data/` 目录；本插件只保存 muse2api 的 API key，由 Magpie 存进本机 `plugin-auth.json`（0600）。
-- ✅ 地址支持 `localhost`、回环 IP、`host.docker.internal`、IPv4 私有网段（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`）和 IPv6 唯一本地地址（`fc00::/7`）。
 
 ## 安装
 
@@ -25,7 +24,7 @@
 
 ```bash
 magpie plugin add github:Muse-vpn/magpie-muse
-magpie plugin login muse2api        # 填地址（留空默认 http://127.0.0.1:18610/v1）和 MUSE2API_KEY
+magpie plugin login muse2api        # 按下表填写服务地址和 MUSE2API_KEY
 magpie plugin                       # 应看到 muse2api 已登录、5 个模型
 magpie provider test muse2api muse-spark
 ```
@@ -41,20 +40,39 @@ magpie plugin add ./magpie-muse
 
 ## 部署 muse2api
 
-按 muse2api 官方 README 部署。Magpie 和 muse2api 同机运行时，可以将服务端口绑定到回环地址：
+登录时按 **Magpie 所在的主机或容器** 能访问的地址填写 muse2api 的 URL。
+
+| 部署方式 | Magpie 登录地址 |
+|---|---|
+| Magpie 能通过本机回环访问 muse2api | 留空，默认 `http://127.0.0.1:18610/v1` |
+| 通过 Docker 宿主机的内网 IPv4 访问 | `http://192.168.1.20:18610/v1` |
+| Magpie 在 Docker 容器内，且该容器可解析并访问 `host.docker.internal` | `http://host.docker.internal:18610/v1` |
+| 通过内网 IPv6 访问 | `http://[fd12:3456::20]:18610/v1` |
+
+支持 `localhost`、回环 IP、`host.docker.internal`、IPv4 私有网段（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`）和 IPv6 唯一本地地址（`fc00::/7`）。表中的内网 IP 请替换成实际地址。
+
+### Docker Compose 端口映射
+
+按 muse2api 的部署说明准备项目和 `.env`，并在 `.env` 中设置强随机 `MUSE2API_KEY`。
 
 ```bash
 git clone https://github.com/czg86389-hub/muse2api.git
 cd muse2api
 cp .env.example .env
-# 编辑 .env：设一个强随机 MUSE2API_KEY，并加一行 MUSE2API_HOST=127.0.0.1
-# Docker 方式还要把 docker-compose.yml 的端口改成 "127.0.0.1:18610:18610"
-docker compose up -d
 ```
 
-然后打开 `http://127.0.0.1:18610/admin`（不要用带 `?key=` 的地址打开，会进日志和浏览器历史），用其 Chrome 扩展把**小号**的登录态导入。扩展权限很宽（能读 muse.ai 的 httpOnly Cookie），服务地址只填你自己的 `http://127.0.0.1:18610`。
+muse2api 在容器内监听 `0.0.0.0:18610`。在 `docker-compose.yml` 的 muse2api 服务下，将 `ports` 改为以下映射，其中 `192.168.1.20` 是 Docker 宿主机的内网 IP。
 
-通过 Docker 宿主机的内网 IP 访问时，确保 muse2api 在容器内监听可达接口，并将 Compose 的端口映射绑定到宿主机内网 IP，例如 `"192.168.1.20:18610:18610"`。然后在 Magpie 的供应商登录中填 `http://192.168.1.20:18610/v1`。muse2api 的 API key 同时是管理密钥，请仅在可信内网开放该端口。
+```yaml
+ports:
+  - "192.168.1.20:18610:18610"
+```
+
+如果 Magpie 通过宿主机的回环地址访问，将映射改为 `"127.0.0.1:18610:18610"`。muse2api 的 API key 同时是管理密钥，请仅在可信内网开放该端口。
+
+运行 `docker compose up -d` 后，在浏览器打开映射地址的 `/admin`，例如 `http://192.168.1.20:18610/admin`。用 muse2api 的 Chrome 扩展导入小号登录态，扩展的服务地址也填写对应的 `http://192.168.1.20:18610`。避免在管理台 URL 中附加 `?key=`，以免密钥进入日志或浏览器历史。
+
+最后运行 `magpie plugin login muse2api`，填写 `http://192.168.1.20:18610/v1` 和 `.env` 里的 `MUSE2API_KEY`。
 
 审计时确认的其它注意点（基于 muse2api v1.6.17 / commit `3db24a1`）：
 
