@@ -8,6 +8,11 @@
 //
 // Unofficial. Personal, local use only. See README.md.
 
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
+
 const PROVIDER = "muse2api";
 const DEFAULT_BASE = "http://127.0.0.1:18610/v1";
 const LOCAL_HOSTNAMES = new Set(["localhost", "host.docker.internal"]);
@@ -149,8 +154,7 @@ function authHeaders(key, extra) {
 // Magpie sends every model chat completions. For the image/video models we
 // translate the last user turn into muse2api's /images/generations or
 // /videos task API and answer with a markdown link to the generated media.
-// Direct /images/* and /videos* requests (Magpie's own image/video APIs)
-// are passed through untouched in forward().
+// Direct /images/* and /videos* requests use the upstream media APIs.
 
 function lastUserTurn(messages) {
   const list = Array.isArray(messages) ? messages : [];
@@ -313,9 +317,72 @@ async function generateVideo(c, body, signal) {
   throw new Error("视频生成超时（11 分钟），可在 muse2api 管理台查看任务状态");
 }
 
+// The video status API may omit the model even though Magpie needs it for
+// gateway-key authorization. Keep the creation-time model across restarts.
+const unsavedVideoModels = new Map();
+
+function videoModelFile(c, taskId) {
+  const stateHome = process.env.XDG_STATE_HOME ||
+    (process.platform === "win32" && process.env.LOCALAPPDATA) ||
+    join(homedir(), ".local", "state");
+  const directory = join(stateHome, "magpie-muse", "video-models");
+  const name = createHash("sha256").update(JSON.stringify([c.baseURL, c.key, taskId])).digest("hex");
+  return { directory, path: join(directory, name) };
+}
+
+async function rememberVideoModel(c, taskId, model) {
+  const { directory, path } = videoModelFile(c, taskId);
+  const temporary = `${path}.${randomUUID()}.tmp`;
+  try {
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    await writeFile(temporary, model, { flag: "wx", mode: 0o600 });
+    await rename(temporary, path);
+    unsavedVideoModels.delete(path);
+  } catch {
+    // A storage failure must not turn an accepted video job into a failed POST.
+    if (unsavedVideoModels.size >= 1024) {
+      unsavedVideoModels.delete(unsavedVideoModels.keys().next().value);
+    }
+    unsavedVideoModels.set(path, model);
+    await rm(temporary, { force: true }).catch(() => {});
+  }
+}
+
+async function videoTaskResponse(c, response, modelRequested, isStatus = false) {
+  if (!response.ok) return response;
+  const task = await response.clone().json().catch(() => null);
+  if (!task || typeof task !== "object" || Array.isArray(task)) return response;
+
+  const upstreamModel = typeof task.model === "string" ? task.model.trim() : "";
+  const taskId = task.id || task.task_id;
+  if (typeof taskId !== "string" || !taskId) return response;
+
+  let model = upstreamModel || modelRequested;
+  if (isStatus) {
+    if (upstreamModel) return response;
+    const { path } = videoModelFile(c, taskId);
+    model = unsavedVideoModels.get(path) || await readFile(path, "utf8").catch(() => "");
+  } else if (model) {
+    await rememberVideoModel(c, taskId, model);
+  }
+  if (upstreamModel || !model) return response;
+
+  const headers = new Headers(response.headers);
+  for (const name of ["content-length", "content-encoding", "etag", "content-md5", "digest", "content-digest", "repr-digest"]) {
+    headers.delete(name);
+  }
+  headers.set("content-type", "application/json");
+  return new Response(JSON.stringify({ ...task, model }), {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
 async function forward(c, input, init) {
   const url = new URL(typeof input === "string" ? input : input.url);
-  const suffix = url.pathname.replace(/^.*\/v1(?=\/|$)/, "") + url.search;
+  const path = url.pathname.replace(/^.*\/v1(?=\/|$)/, "");
+  const suffix = path + url.search;
   const method = (init?.method || "GET").toUpperCase();
 
   if (method === "POST" && suffix.startsWith("/chat/completions")) {
@@ -343,7 +410,21 @@ async function forward(c, input, init) {
   }
 
   const headers = authHeaders(c.key, init?.headers);
-  return fetchUpstream(`${c.baseURL}${suffix}`, { ...init, headers }, c.baseURL);
+  const response = await fetchUpstream(`${c.baseURL}${suffix}`, { ...init, headers }, c.baseURL);
+  if (method === "POST" && /^\/videos(?:\/generations)?\/?$/.test(path)) {
+    // Magpie submits JSON to the OpenAI-shaped video creation endpoint.
+    const payload = typeof init.body === "string" ? init.body :
+      ArrayBuffer.isView(init.body) || init.body instanceof ArrayBuffer ? new TextDecoder().decode(init.body) : "";
+    const body = await new Response(payload).json().catch(() => null);
+    const model = typeof body?.model === "string" ? body.model.trim() : "";
+    const requestedModel = VIDEO_MODELS.has(model) ? model :
+      body && !Object.hasOwn(body, "model") ? "muse-video" : "";
+    return videoTaskResponse(c, response, requestedModel);
+  }
+  if (method === "GET" && /^\/videos\/(?:generations\/)?[^/]+\/?$/.test(path)) {
+    return videoTaskResponse(c, response, "", true);
+  }
+  return response;
 }
 
 function toProviderModel(id, baseURL) {

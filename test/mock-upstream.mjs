@@ -4,6 +4,7 @@
 import { createServer } from "node:http";
 
 export function startMock({ port = 0, key = "mock-key" } = {}) {
+  let nextTaskId = 0;
   const server = createServer((req, res) => {
     const url = new URL(req.url, "http://127.0.0.1");
     const send = (status, obj, type = "application/json") => {
@@ -55,18 +56,20 @@ export function startMock({ port = 0, key = "mock-key" } = {}) {
           usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
         });
       }
-      if (url.pathname === "/v1/images/generations") {
+      if (["/v1/images/generations", "/v1/images/edits"].includes(url.pathname)) {
         return send(200, {
           created: 1,
           data: [{ url: "http://127.0.0.1/mock/img_mock.webp", kind: "image", revised_prompt: body.prompt }],
         });
       }
-      if (url.pathname === "/v1/videos" && req.method === "POST") {
-        return send(200, { id: "task_mock", status: "queued" });
+      if (["/v1/videos", "/v1/videos/generations"].includes(url.pathname) && req.method === "POST") {
+        return send(200, { id: `task_mock_${++nextTaskId}`, status: "queued" });
       }
-      if (url.pathname === "/v1/videos/task_mock") {
+      const video = /^\/v1\/videos\/(?:generations\/)?(task_mock_(?:\d+|legacy|with_model))$/.exec(url.pathname);
+      if (video) {
         return send(200, {
-          id: "task_mock",
+          id: video[1],
+          ...(video[1] === "task_mock_with_model" ? { model: "muse-video-2.0" } : {}),
           status: "succeeded",
           progress: 100,
           result: { url: "http://127.0.0.1/mock/vid_mock.mp4" },

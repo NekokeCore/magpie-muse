@@ -1,5 +1,8 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { MagpieMusePlugin, _internal } from "../index.mjs";
 import { startMock } from "./mock-upstream.mjs";
 
@@ -136,6 +139,61 @@ test("loader fetch: video model creates and polls a task (non-stream)", async ()
   });
   const data = await res.json();
   assert.match(data.choices[0].message.content, /vid_mock\.mp4/);
+});
+
+test("video status restores the creation model after the plugin reloads", async (t) => {
+  const stateHome = await mkdtemp(join(tmpdir(), "magpie-muse-test-"));
+  const previousStateHome = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = stateHome;
+  t.after(async () => {
+    if (previousStateHome === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = previousStateHome;
+    await rm(stateHome, { recursive: true, force: true });
+  });
+
+  const loader = await hooks.auth.loader(async () => auth);
+  const jobs = await Promise.all(["muse-video", "muse-video-2.0"].map(async (model) => {
+    const response = await loader.fetch(`${mock.base}/videos/generations`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model, prompt: "test video" }),
+    });
+    const job = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(job.model, model);
+    return job;
+  }));
+
+  const { MagpieMusePlugin: reloadedPlugin } = await import("../index.mjs?video-task-model-reload");
+  const reloadedHooks = await reloadedPlugin({});
+  const poller = await reloadedHooks.auth.loader(async () => auth);
+  for (const job of jobs) {
+    const response = await poller.fetch(`${mock.base}/videos/${job.id}`);
+    const status = await response.json();
+    assert.equal(status.id, job.id);
+    assert.equal(status.model, job.model);
+    assert.equal(status.status, "succeeded");
+    assert.match(status.result.url, /vid_mock\.mp4/);
+  }
+  const legacy = await poller.fetch(`${mock.base}/videos/task_mock_legacy?model=muse-video`);
+  assert.equal((await legacy.json()).model, undefined);
+  const upstream = await poller.fetch(`${mock.base}/videos/task_mock_with_model`);
+  assert.equal((await upstream.json()).model, "muse-video-2.0");
+});
+
+test("direct image generation and editing return media without video task metadata", async () => {
+  const loader = await hooks.auth.loader(async () => auth);
+  for (const path of ["generations", "edits"]) {
+    const response = await loader.fetch(`${mock.base}/images/${path}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "muse-image", prompt: "test image" }),
+    });
+    assert.equal(response.status, 200);
+    const data = await response.json();
+    assert.match(data.data[0].url, /img_mock\.webp/);
+    assert.equal(data.model, undefined);
+  }
 });
 
 test("loader fetch: offline upstream gives a clear 502, not a hang", async () => {
