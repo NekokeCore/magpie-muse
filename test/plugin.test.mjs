@@ -14,12 +14,31 @@ before(async () => {
 });
 after(() => mock.server.close());
 
-test("normalizeBaseURL: defaults, /v1 suffix, loopback only", () => {
+test("normalizeBaseURL: defaults, /v1 suffix, and local network addresses", () => {
   assert.equal(_internal.normalizeBaseURL(""), "http://127.0.0.1:18610/v1");
   assert.equal(_internal.normalizeBaseURL("127.0.0.1:18610"), "http://127.0.0.1:18610/v1");
   assert.equal(_internal.normalizeBaseURL("http://localhost:9999/v1/"), "http://localhost:9999/v1");
-  assert.throws(() => _internal.normalizeBaseURL("http://203.0.113.9:18610/v1"), /只连接本机/);
-  assert.throws(() => _internal.normalizeBaseURL("https://example.com/v1"), /只连接本机/);
+  const allowed = [
+    "127.0.0.2", "10.20.30.40", "172.16.0.1", "172.31.255.254", "192.168.1.20",
+    "[::1]", "[fc00::1]", "[fd12:3456::1]", "[::ffff:ac11:1]", "host.docker.internal",
+  ];
+  for (const host of allowed) {
+    const base = `http://${host}:18610`;
+    assert.equal(_internal.normalizeBaseURL(base), `${base}/v1`);
+    assert.equal(hooks.auth.methods[0].prompts[0].validate(base), undefined);
+  }
+  assert.equal(
+    _internal.normalizeBaseURL("https://[::ffff:192.168.1.20]:18610/v1/"),
+    "https://[::ffff:c0a8:114]:18610/v1",
+  );
+
+  const rejected = [
+    "172.15.255.254", "172.32.0.1", "192.169.1.20", "203.0.113.9", "192.168.example.com",
+    "0.0.0.0", "[::]", "[2001:db8::1]", "[::ffff:cb00:7109]", "example.com",
+  ];
+  for (const host of rejected) {
+    assert.throws(() => _internal.normalizeBaseURL(`http://${host}:18610`), /只允许本机、内网 IP/);
+  }
 });
 
 test("config hook declares provider and models without tool calling", async () => {
@@ -50,11 +69,11 @@ test("authorize: saves baseURL+key only after probing the service", async () => 
 
   const offline = await method.authorize({ baseURL: "http://127.0.0.1:9/v1", key: "mock-key" });
   assert.equal(offline.type, "failed");
-  assert.match(offline.error, /连不上本机 muse2api/);
+  assert.match(offline.error, /连不上 muse2api/);
 
   const remote = await method.authorize({ baseURL: "http://203.0.113.9:18610/v1", key: "x" });
   assert.equal(remote.type, "failed");
-  assert.match(remote.error, /只连接本机/);
+  assert.match(remote.error, /只允许本机、内网 IP/);
 });
 
 test("provider.models maps upstream ids with modalities", async () => {
@@ -67,7 +86,7 @@ test("provider.models maps upstream ids with modalities", async () => {
 
 test("provider.models throws a clear offline error", async () => {
   const dead = { type: "api", key: "k", metadata: { baseURL: "http://127.0.0.1:9/v1" } };
-  await assert.rejects(() => hooks.provider.models({ models: {} }, { auth: dead }), /连不上本机 muse2api/);
+  await assert.rejects(() => hooks.provider.models({ models: {} }, { auth: dead }), /连不上 muse2api/);
 });
 
 test("loader fetch: streaming chat passes through", async () => {
@@ -129,7 +148,7 @@ test("loader fetch: offline upstream gives a clear 502, not a hang", async () =>
   });
   assert.equal(res.status, 502);
   const data = await res.json();
-  assert.match(data.error.message, /连不上本机 muse2api/);
+  assert.match(data.error.message, /连不上 muse2api/);
 });
 
 test("usage reports the local account pool, and offline clearly", async () => {
@@ -138,7 +157,7 @@ test("usage reports the local account pool, and offline clearly", async () => {
   assert.match(ok.windows[0].display, /1 个账号/);
   const dead = { type: "api", key: "k", metadata: { baseURL: "http://127.0.0.1:9/v1" } };
   const off = await hooks.auth.usage(async () => dead);
-  assert.match(off.error, /连不上本机 muse2api/);
+  assert.match(off.error, /连不上 muse2api/);
 });
 
 test("lastUserTurn and parseVideoHints", () => {

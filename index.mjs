@@ -1,6 +1,6 @@
-// magpie-muse — Magpie provider plugin for a *local* muse2api instance.
+// magpie-muse — Magpie provider plugin for a local or private-network muse2api instance.
 //
-// v0.1 scope: connect to an already-running muse2api on this machine
+// Connect to an already-running muse2api on this machine or a private network
 // (base_url + API key at sign-in). It does not download, start, or manage
 // muse2api, and it never sees Muse cookies: those stay in muse2api's own
 // data directory. The only secret this plugin handles is the muse2api API
@@ -10,7 +10,7 @@
 
 const PROVIDER = "muse2api";
 const DEFAULT_BASE = "http://127.0.0.1:18610/v1";
-const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]", "host.docker.internal"]);
+const LOCAL_HOSTNAMES = new Set(["localhost", "host.docker.internal"]);
 
 const IMAGE_MODELS = new Set(["muse-image", "muse-image-2", "muse-image-2.0"]);
 const VIDEO_MODELS = new Set(["muse-video", "muse-video-2", "muse-video-2.0"]);
@@ -63,6 +63,28 @@ const MODEL_DEFS = {
   },
 };
 
+function isLocalIPv4(first, second) {
+  return first === 127 || first === 10 ||
+    (first === 172 && second >= 16 && second <= 31) ||
+    (first === 192 && second === 168);
+}
+
+function isLocalHost(hostname) {
+  if (LOCAL_HOSTNAMES.has(hostname) || hostname === "[::1]") return true;
+
+  // URL canonicalizes IPv4 literals and compresses IPv4-mapped IPv6 literals.
+  const ipv4 = /^(\d+)\.(\d+)\.\d+\.\d+$/.exec(hostname);
+  if (ipv4) return isLocalIPv4(Number(ipv4[1]), Number(ipv4[2]));
+
+  const mapped = /^\[::ffff:([\da-f]{1,4}):[\da-f]{1,4}\]$/.exec(hostname);
+  if (mapped) {
+    const prefix = Number.parseInt(mapped[1], 16);
+    return isLocalIPv4(prefix >> 8, prefix & 0xff);
+  }
+
+  return /^\[f[cd][\da-f]{2}:/.test(hostname);
+}
+
 function normalizeBaseURL(value) {
   let raw = String(value ?? "").trim();
   if (!raw) raw = DEFAULT_BASE;
@@ -73,10 +95,9 @@ function normalizeBaseURL(value) {
   } catch {
     throw new Error(`地址看不懂：${raw}（示例 http://127.0.0.1:18610/v1）`);
   }
-  if (!LOOPBACK_HOSTS.has(url.hostname.toLowerCase())) {
+  if (!isLocalHost(url.hostname)) {
     throw new Error(
-      "v0.1 只连接本机 muse2api：地址必须是 127.0.0.1 / localhost。" +
-        "muse2api 的 API key 同时是管理密钥，不要把服务暴露到公网或局域网。",
+      "muse2api 地址只允许本机、内网 IP 或 host.docker.internal（例如 http://192.168.1.20:18610/v1）。",
     );
   }
   let path = url.pathname.replace(/\/+$/, "");
@@ -92,8 +113,8 @@ function credentials(auth) {
 
 function offlineMessage(baseURL) {
   return (
-    `连不上本机 muse2api（${baseURL}）。请先在本机启动 muse2api 并确认它监听 127.0.0.1:18610，` +
-    `再重试；如果端口不同，重新登录本插件并填写实际地址。`
+    `连不上 muse2api（${baseURL}）。请确认服务已启动，并且 Magpie 所在的主机或容器可以访问该地址。` +
+    `如果地址或端口不同，请重新登录并填写实际地址。`
   );
 }
 
@@ -408,13 +429,13 @@ export const MagpieMusePlugin = async () => ({
     methods: [
       {
         type: "api",
-        label: "连接本机 muse2api（地址 + API key）",
+        label: "连接 muse2api（地址 + API key）",
         placeholder: "muse2api 的 MUSE2API_KEY",
         prompts: [
           {
             type: "text",
             key: "baseURL",
-            message: "本机 muse2api 地址（留空用默认）",
+            message: "muse2api 本机或内网地址（留空用默认）",
             placeholder: DEFAULT_BASE,
             validate: (value) => {
               try {
@@ -469,7 +490,7 @@ export const MagpieMusePlugin = async () => ({
     async usage(getAuth) {
       const auth = await getAuth();
       if (auth?.type !== "api") {
-        return { error: "还没有登录本机 muse2api", windows: [], signIn: "kept" };
+        return { error: "还没有登录 muse2api", windows: [], signIn: "kept" };
       }
       const c = credentials(auth);
       const root = c.baseURL.replace(/\/v1$/, "");

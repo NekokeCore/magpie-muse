@@ -1,6 +1,6 @@
 # magpie-muse
 
-在 [Magpie](https://usemagpie.ai/docs/plugins) 里连接**本机已运行的 [muse2api](https://github.com/czg86389-hub/muse2api)**，把 Muse 网页版能力变成 Magpie 的一个供应商：
+在 [Magpie](https://usemagpie.ai/docs/plugins) 里连接**本机或内网已运行的 [muse2api](https://github.com/czg86389-hub/muse2api)**，把 Muse 网页版能力变成 Magpie 的一个供应商：
 
 | 模型 | 能力 |
 |---|---|
@@ -12,16 +12,16 @@
 
 ## v0.1 做什么、不做什么
 
-- ✅ 连接已有本地 muse2api：登录时填地址 + API key，保存前先探活验证（地址不对、key 不对、服务没启动都会明确报错，不会存一个假登录）。
+- ✅ 连接已有的本机或内网 muse2api：登录时填地址 + API key，保存前先探活验证（地址不对、key 不对、服务没启动都会明确报错，不会存一个假登录）。
 - ✅ 模型列表从 muse2api 的 `/v1/models` 实时读取；对话流式透传；生图/生视频把最后一条用户消息翻译成 muse2api 的任务接口，流式时有心跳保活，完成后回 markdown 媒体链接；Magpie 自己的 `/v1/images/*`、`/v1/videos*` 请求原样透传。
 - ✅ 服务离线时明确报错（502 + 启动指引），不假装成功、不无限等待。
 - ❌ **不自动下载/启动 muse2api（sidecar）**：muse2api 需要 Python + Chromium + 导号扩展，跨平台可靠自启做不到一晚交付，硬做就是半成品。列入后续计划（见下）。
 - ❌ 不碰 Muse Cookie：Cookie 只留在 muse2api 自己的 `data/` 目录；本插件只保存 muse2api 的 API key，由 Magpie 存进本机 `plugin-auth.json`（0600）。
-- ❌ 只允许连接 `127.0.0.1` / `localhost`：muse2api 的 API key 同时是管理密钥，本插件拒绝把 key 发给任何远程地址。
+- ✅ 地址支持 `localhost`、回环 IP、`host.docker.internal`、IPv4 私有网段（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`）和 IPv6 唯一本地地址（`fc00::/7`）。
 
 ## 安装
 
-前提：本机已装 Magpie，且 muse2api 已在本机跑起来并导入了账号（见下一节）。
+前提：已安装 Magpie，且 muse2api 已在本机或可达的内网地址运行并导入了账号（见下一节）。
 
 ```bash
 magpie plugin add github:Muse-vpn/magpie-muse
@@ -39,9 +39,9 @@ git clone https://github.com/Muse-vpn/magpie-muse.git
 magpie plugin add ./magpie-muse
 ```
 
-## 前提：本机 muse2api（安全姿势）
+## 部署 muse2api
 
-按 muse2api 官方 README 部署，但**务必只绑本机**（上游默认 `0.0.0.0`，Docker Compose 默认把端口发布到所有网卡；它的 API key = 管理 key，暴露出去等于交出账号池）：
+按 muse2api 官方 README 部署。Magpie 和 muse2api 同机运行时，可以将服务端口绑定到回环地址：
 
 ```bash
 git clone https://github.com/czg86389-hub/muse2api.git
@@ -53,6 +53,8 @@ docker compose up -d
 ```
 
 然后打开 `http://127.0.0.1:18610/admin`（不要用带 `?key=` 的地址打开，会进日志和浏览器历史），用其 Chrome 扩展把**小号**的登录态导入。扩展权限很宽（能读 muse.ai 的 httpOnly Cookie），服务地址只填你自己的 `http://127.0.0.1:18610`。
+
+通过 Docker 宿主机的内网 IP 访问时，确保 muse2api 在容器内监听可达接口，并将 Compose 的端口映射绑定到宿主机内网 IP，例如 `"192.168.1.20:18610:18610"`。然后在 Magpie 的供应商登录中填 `http://192.168.1.20:18610/v1`。muse2api 的 API key 同时是管理密钥，请仅在可信内网开放该端口。
 
 审计时确认的其它注意点（基于 muse2api v1.6.17 / commit `3db24a1`）：
 
