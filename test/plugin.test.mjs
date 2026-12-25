@@ -4,7 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MagpieMusePlugin, _internal } from "../index.mjs";
-import { startMock } from "./mock-upstream.mjs";
+import { mockPng, mockVideo, startMock } from "./mock-upstream.mjs";
 
 let mock;
 let hooks;
@@ -122,7 +122,8 @@ test("loader fetch: image model translates to /images/generations (stream)", asy
     }),
   });
   const text = await res.text();
-  assert.match(text, /img_mock\.webp/);
+  assert.ok(text.includes(`data:image/png;base64,${mockPng}`));
+  assert.doesNotMatch(text, /\/v1\/media\//);
   assert.match(text, /\[DONE\]/);
 });
 
@@ -172,8 +173,15 @@ test("video status restores the creation model after the plugin reloads", async 
     const status = await response.json();
     assert.equal(status.id, job.id);
     assert.equal(status.model, job.model);
-    assert.equal(status.status, "succeeded");
-    assert.match(status.result.url, /vid_mock\.mp4/);
+    assert.equal(status.status, "completed");
+    assert.equal(status.progress, 100);
+    assert.equal(status.result.kind, "video");
+    assert.doesNotMatch(JSON.stringify(status), /\/v1\/media\//);
+
+    const content = await poller.fetch(`${mock.base}/videos/${job.id}/content`);
+    assert.equal(content.status, 200);
+    assert.equal(content.headers.get("content-type"), "video/mp4");
+    assert.deepEqual(Buffer.from(await content.arrayBuffer()), mockVideo);
   }
   const legacy = await poller.fetch(`${mock.base}/videos/task_mock_legacy?model=muse-video`);
   assert.equal((await legacy.json()).model, undefined);
@@ -181,18 +189,27 @@ test("video status restores the creation model after the plugin reloads", async 
   assert.equal((await upstream.json()).model, "muse-video-2.0");
 });
 
-test("direct image generation and editing return media without video task metadata", async () => {
+test("image generation, multipart editing and task results return inline image bytes", async () => {
   const loader = await hooks.auth.loader(async () => auth);
-  for (const path of ["generations", "edits"]) {
-    const response = await loader.fetch(`${mock.base}/images/${path}`, {
+  const edit = new FormData();
+  edit.set("model", "muse-image");
+  edit.set("prompt", "test image edit");
+  edit.set("image", new Blob([Buffer.from(mockPng, "base64")], { type: "image/png" }), "reference.png");
+  const replies = await Promise.all([
+    loader.fetch(`${mock.base}/images/generations`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ model: "muse-image", prompt: "test image" }),
-    });
+      body: JSON.stringify({ model: "muse-image", prompt: "test image", response_format: "b64_json" }),
+    }),
+    loader.fetch(`${mock.base}/images/edits`, { method: "POST", body: edit }),
+    loader.fetch(`${mock.base}/images/tasks/task_image_mock`),
+  ]);
+  for (const response of replies) {
     assert.equal(response.status, 200);
     const data = await response.json();
-    assert.match(data.data[0].url, /img_mock\.webp/);
-    assert.equal(data.model, undefined);
+    assert.equal(data.data[0].b64_json, mockPng);
+    assert.equal(data.data[0].mime_type, "image/png");
+    assert.doesNotMatch(JSON.stringify(data), /\/v1\/media\//);
   }
 });
 

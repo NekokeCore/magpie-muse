@@ -74,6 +74,10 @@ ports:
 
 最后运行 `magpie plugin login muse2api`，填写 `http://192.168.1.20:18610/v1` 和 `.env` 里的 `MUSE2API_KEY`。
 
+### 通过 Magpie 接入 Infinite Canvas
+
+画布渠道使用 Magpie 的 `/v1` 基础地址和 Magpie 网关 Key。视频任务完成后，画布通过 Magpie 的 `/v1/videos/<任务 ID>/content` 下载视频。生图和图像编辑通过 Magpie 返回 `b64_json`。这两条媒体链路只需要 Magpie 能从内网访问 muse2api，可以关闭 muse2api 的公网入口。已保存的画布节点仍使用创建时保存的媒体地址。
+
 审计时确认的其它注意点（基于 muse2api v1.6.17 / commit `3db24a1`）：
 
 - 账号 Cookie 与代理密码明文存在 `data/accounts.json`（未见 0600 权限设置）：保护好 `data/` 目录和备份，不要同步到网盘/仓库。

@@ -9,6 +9,7 @@
 // Unofficial. Personal, local use only. See README.md.
 
 import { createHash, randomUUID } from "node:crypto";
+import { Buffer } from "node:buffer";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -150,6 +151,86 @@ function authHeaders(key, extra) {
   return headers;
 }
 
+function jsonResponse(response, body) {
+  const headers = new Headers(response.headers);
+  for (const name of ["content-length", "content-encoding", "etag", "content-md5", "digest", "content-digest", "repr-digest"]) {
+    headers.delete(name);
+  }
+  headers.set("content-type", "application/json");
+  return new Response(JSON.stringify(body), {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+function stripMediaLinks(object) {
+  let changed = false;
+  for (const fields of [object, object.result, object.video, object.content]) {
+    if (!fields || typeof fields !== "object") continue;
+    for (const name of ["url", "video_url", "result_url"]) {
+      if (!Object.hasOwn(fields, name)) continue;
+      delete fields[name];
+      changed = true;
+    }
+  }
+  if (typeof object.video === "string") {
+    delete object.video;
+    changed = true;
+  }
+  return changed;
+}
+
+function imageMime(base64) {
+  const head = Buffer.from(base64.slice(0, 24), "base64");
+  if (head.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex"))) return "image/png";
+  if (head.subarray(0, 3).equals(Buffer.from("ffd8ff", "hex"))) return "image/jpeg";
+  if (head.toString("ascii", 0, 3) === "GIF") return "image/gif";
+  if (head.toString("ascii", 0, 4) === "RIFF" && head.toString("ascii", 8, 12) === "WEBP") return "image/webp";
+  if (head.toString("ascii", 4, 8) === "ftyp" && head.toString("ascii", 8, 12) === "avif") return "image/avif";
+  return undefined;
+}
+
+async function inlineImage(c, { url, b64_json: supplied, ...image }, signal) {
+  let b64_json = supplied;
+  let mimeType = image.mime_type || image.media_type;
+  if (!b64_json) {
+    const path = new URL(url, c.baseURL).pathname;
+    const filename = /\/v1\/media\/([\w.-]+)$/.exec(path)?.[1];
+    if (!filename || filename === "." || filename === "..") {
+      throw new Error("muse2api 没有返回可读取的图片数据");
+    }
+    // Read the file from the configured private upstream, even if its URL names a public host.
+    const response = await fetch(`${c.baseURL}/media/${encodeURIComponent(filename)}`, {
+      headers: authHeaders(c.key), redirect: "error", signal,
+    });
+    mimeType = response.headers.get("content-type")?.split(";")[0];
+    if (!response.ok || !mimeType?.startsWith("image/")) {
+      await response.body?.cancel();
+      throw new Error(`muse2api 图片读取失败（HTTP ${response.status}）`);
+    }
+    b64_json = Buffer.from(await response.arrayBuffer()).toString("base64");
+  }
+  mimeType = imageMime(b64_json) || mimeType;
+  return { ...image, b64_json, ...(mimeType && { mime_type: mimeType }) };
+}
+
+async function imageResponse(c, response, signal) {
+  if (!response.ok) return response;
+  const body = await response.clone().json().catch(() => null);
+  if (!Array.isArray(body?.data)) return response;
+  try {
+    body.data = await Promise.all(body.data.map((image) => inlineImage(c, image, signal)));
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    await response.body?.cancel();
+    return openAIError(502, err.message);
+  }
+  stripMediaLinks(body);
+  await response.body?.cancel();
+  return jsonResponse(response, body);
+}
+
 // ---- chat -> image/video translation -------------------------------------
 // Magpie sends every model chat completions. For the image/video models we
 // translate the last user turn into muse2api's /images/generations or
@@ -256,7 +337,7 @@ function chatCompletionStream(model, produce, signal) {
 async function generateImage(c, body, signal) {
   const { text, images } = lastUserTurn(body.messages);
   if (!text) throw new Error("没有可用的生图提示词（最后一条用户消息为空）");
-  const payload = { model: body.model, prompt: text, response_format: "url" };
+  const payload = { model: body.model, prompt: text, response_format: "b64_json" };
   const aspect = typeof body.size === "string" && ASPECT_RE.test(body.size)
     ? body.size
     : text.match(ASPECT_RE)?.[1];
@@ -272,9 +353,10 @@ async function generateImage(c, body, signal) {
   if (!res.ok) {
     throw new Error(data?.error?.message || `muse2api 生图接口返回 ${res.status}`);
   }
-  const url = data?.data?.[0]?.url;
-  if (!url) throw new Error("muse2api 没有返回图片地址");
-  return `![生成的图片](${url})\n\n${url}`;
+  if (!data?.data?.[0]) throw new Error("muse2api 没有返回图片");
+  const image = await inlineImage(c, data.data[0], signal);
+  if (!image.mime_type) throw new Error("muse2api 返回了无法识别的图片类型");
+  return `![生成的图片](data:${image.mime_type};base64,${image.b64_json})`;
 }
 
 async function generateVideo(c, body, signal) {
@@ -355,28 +437,29 @@ async function videoTaskResponse(c, response, modelRequested, isStatus = false) 
 
   const upstreamModel = typeof task.model === "string" ? task.model.trim() : "";
   const taskId = task.id || task.task_id;
-  if (typeof taskId !== "string" || !taskId) return response;
-
-  let model = upstreamModel || modelRequested;
-  if (isStatus) {
-    if (upstreamModel) return response;
-    const { path } = videoModelFile(c, taskId);
-    model = unsavedVideoModels.get(path) || await readFile(path, "utf8").catch(() => "");
-  } else if (model) {
-    await rememberVideoModel(c, taskId, model);
+  let model = upstreamModel;
+  if (typeof taskId === "string" && taskId) {
+    if (isStatus && !model) {
+      const { path } = videoModelFile(c, taskId);
+      model = unsavedVideoModels.get(path) || await readFile(path, "utf8").catch(() => "");
+    } else if (!isStatus && (model || modelRequested)) {
+      model ||= modelRequested;
+      await rememberVideoModel(c, taskId, model);
+    }
   }
-  if (upstreamModel || !model) return response;
-
-  const headers = new Headers(response.headers);
-  for (const name of ["content-length", "content-encoding", "etag", "content-md5", "digest", "content-digest", "repr-digest"]) {
-    headers.delete(name);
+  // Canvas uses the authenticated /videos/{id}/content route when no direct link is present.
+  let changed = stripMediaLinks(task);
+  if (["succeeded", "success", "done"].includes(task.status)) {
+    task.status = "completed";
+    changed = true;
   }
-  headers.set("content-type", "application/json");
-  return new Response(JSON.stringify({ ...task, model }), {
-    status: response.status,
-    statusText: response.statusText,
-    headers,
-  });
+  if (!upstreamModel && model) {
+    task.model = model;
+    changed = true;
+  }
+  if (!changed) return response;
+  await response.body?.cancel();
+  return jsonResponse(response, task);
 }
 
 async function forward(c, input, init) {
@@ -423,6 +506,10 @@ async function forward(c, input, init) {
   }
   if (method === "GET" && /^\/videos\/(?:generations\/)?[^/]+\/?$/.test(path)) {
     return videoTaskResponse(c, response, "", true);
+  }
+  if ((method === "POST" && /^\/images\/(?:generations|edits)\/?$/.test(path)) ||
+      (method === "GET" && /^\/images\/tasks\/[^/]+\/?$/.test(path))) {
+    return imageResponse(c, response, init?.signal);
   }
   return response;
 }
