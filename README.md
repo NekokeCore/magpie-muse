@@ -78,6 +78,8 @@ ports:
 
 画布渠道使用 Magpie 的 `/v1` 基础地址和 Magpie 网关 Key。视频任务完成后，画布通过 Magpie 的 `/v1/videos/<任务 ID>/content` 下载视频。生图和图像编辑通过 Magpie 返回 `b64_json`。这两条媒体链路只需要 Magpie 能从内网访问 muse2api，可以关闭 muse2api 的公网入口。已保存的画布节点仍使用创建时保存的媒体地址。
 
+单张参考图可直接使用画布的 **Videos 协议视频**。如果使用 **Videos 扩展协议视频**，请在对应的调用脚本中把首帧文件字段 `first_frame` 改为 `input_reference`，把普通参考图字段 `image[]` 改为 `reference_images[]`，尾帧继续使用 `last_frame`。Magpie 会读取这些文件字段，插件再按首帧、参考图、尾帧的顺序传给 muse2api。
+
 审计时确认的其它注意点（基于 muse2api v1.6.17 / commit `3db24a1`）：
 
 - 账号 Cookie 与代理密码明文存在 `data/accounts.json`（未见 0600 权限设置）：保护好 `data/` 目录和备份，不要同步到网盘/仓库。

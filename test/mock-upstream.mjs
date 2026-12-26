@@ -8,6 +8,7 @@ export const mockVideo = Buffer.from("00000018667479706d703432000000006d70343269
 
 export function startMock({ port = 0, key = "mock-key" } = {}) {
   let nextTaskId = 0;
+  const videoRequests = new Map();
   const server = createServer((req, res) => {
     const url = new URL(req.url, "http://127.0.0.1");
     const send = (status, obj, type = "application/json") => {
@@ -84,7 +85,9 @@ export function startMock({ port = 0, key = "mock-key" } = {}) {
         });
       }
       if (["/v1/videos", "/v1/videos/generations"].includes(url.pathname) && req.method === "POST") {
-        return send(200, { id: `task_mock_${++nextTaskId}`, status: "queued" });
+        const id = `task_mock_${++nextTaskId}`;
+        videoRequests.set(id, body);
+        return send(200, { id, status: "queued" });
       }
       const video = /^\/v1\/videos\/(?:generations\/)?(task_mock_(?:\d+|legacy|with_model))$/.exec(url.pathname);
       if (video) {
@@ -104,7 +107,7 @@ export function startMock({ port = 0, key = "mock-key" } = {}) {
   });
   return new Promise((resolve) => {
     server.listen(port, "127.0.0.1", () =>
-      resolve({ server, port: server.address().port, base: `http://127.0.0.1:${server.address().port}/v1` }),
+      resolve({ server, port: server.address().port, base: `http://127.0.0.1:${server.address().port}/v1`, videoRequests }),
     );
   });
 }

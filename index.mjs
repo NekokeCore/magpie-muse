@@ -462,6 +462,36 @@ async function videoTaskResponse(c, response, modelRequested, isStatus = false) 
   return jsonResponse(response, task);
 }
 
+function parseVideoRequest(payload) {
+  const text = typeof payload === "string" ? payload :
+    ArrayBuffer.isView(payload) || payload instanceof ArrayBuffer ? new TextDecoder().decode(payload) : "";
+  try {
+    const body = JSON.parse(text);
+    return body && typeof body === "object" && !Array.isArray(body) ? body : null;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeVideoReferences(body) {
+  if (!body) return body;
+  const { input_reference, first_frame, last_frame, reference_images, ...upstream } = body;
+  const first = input_reference || first_frame;
+  const references = Array.isArray(reference_images) ? reference_images : [reference_images];
+  if (!first && !last_frame && !references.some(Boolean)) return body;
+  if (body.images != null && !Array.isArray(body.images)) return body;
+
+  // Magpie sends OpenAI's frame and reference fields as data URLs. Muse takes
+  // them as an ordered images array and forbids mixing it with legacy fields.
+  const native = body.images?.length ? body.images : [body.reference_image || body.image_url || body.image];
+  const images = [...new Set([first, ...native, ...references].filter(Boolean))];
+  if (last_frame) images.push(last_frame);
+  delete upstream.reference_image;
+  delete upstream.image_url;
+  delete upstream.image;
+  return { ...upstream, images };
+}
+
 async function forward(c, input, init) {
   const url = new URL(typeof input === "string" ? input : input.url);
   const path = url.pathname.replace(/^.*\/v1(?=\/|$)/, "");
@@ -493,17 +523,22 @@ async function forward(c, input, init) {
   }
 
   const headers = authHeaders(c.key, init?.headers);
-  const response = await fetchUpstream(`${c.baseURL}${suffix}`, { ...init, headers }, c.baseURL);
+  const request = { ...init, headers };
   if (method === "POST" && /^\/videos(?:\/generations)?\/?$/.test(path)) {
-    // Magpie submits JSON to the OpenAI-shaped video creation endpoint.
-    const payload = typeof init.body === "string" ? init.body :
-      ArrayBuffer.isView(init.body) || init.body instanceof ArrayBuffer ? new TextDecoder().decode(init.body) : "";
-    const body = await new Response(payload).json().catch(() => null);
+    const body = parseVideoRequest(init.body);
+    const normalized = normalizeVideoReferences(body);
+    if (normalized !== body) {
+      headers.delete("content-length");
+      headers.set("content-type", "application/json");
+      request.body = JSON.stringify(normalized);
+    }
+    const response = await fetchUpstream(`${c.baseURL}${suffix}`, request, c.baseURL);
     const model = typeof body?.model === "string" ? body.model.trim() : "";
     const requestedModel = VIDEO_MODELS.has(model) ? model :
       body && !Object.hasOwn(body, "model") ? "muse-video" : "";
     return videoTaskResponse(c, response, requestedModel);
   }
+  const response = await fetchUpstream(`${c.baseURL}${suffix}`, request, c.baseURL);
   if (method === "GET" && /^\/videos\/(?:generations\/)?[^/]+\/?$/.test(path)) {
     return videoTaskResponse(c, response, "", true);
   }

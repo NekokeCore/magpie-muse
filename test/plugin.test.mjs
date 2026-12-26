@@ -142,7 +142,7 @@ test("loader fetch: video model creates and polls a task (non-stream)", async ()
   assert.match(data.choices[0].message.content, /vid_mock\.mp4/);
 });
 
-test("video status restores the creation model after the plugin reloads", async (t) => {
+test("video references reach muse2api and status restores the model after reload", async (t) => {
   const stateHome = await mkdtemp(join(tmpdir(), "magpie-muse-test-"));
   const previousStateHome = process.env.XDG_STATE_HOME;
   process.env.XDG_STATE_HOME = stateHome;
@@ -153,15 +153,30 @@ test("video status restores the creation model after the plugin reloads", async 
   });
 
   const loader = await hooks.auth.loader(async () => auth);
-  const jobs = await Promise.all(["muse-video", "muse-video-2.0"].map(async (model) => {
-    const response = await loader.fetch(`${mock.base}/videos/generations`, {
+  const first = "data:image/png;base64,Zmlyc3Q=";
+  const subject = "data:image/png;base64,c3ViamVjdA==";
+  const existing = "data:image/png;base64,ZXhpc3Rpbmc=";
+  const last = "data:image/png;base64,bGFzdA==";
+  const scenarios = [
+    { model: "muse-video", path: "videos", references: { input_reference: first }, images: [first] },
+    {
+      model: "muse-video-2.0",
+      path: "videos/generations",
+      references: { first_frame: first, images: [existing], reference_images: [existing, subject], last_frame: last },
+      images: [first, existing, subject, last],
+    },
+  ];
+  const jobs = await Promise.all(scenarios.map(async ({ model, path, references, images }) => {
+    const body = Buffer.from(JSON.stringify({ model, prompt: "test video", seconds: 6, ...references }));
+    const response = await loader.fetch(`${mock.base}/${path}`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ model, prompt: "test video" }),
+      headers: { "content-type": "application/json", "content-length": String(body.length) },
+      body,
     });
     const job = await response.json();
     assert.equal(response.status, 200);
     assert.equal(job.model, model);
+    assert.deepEqual(mock.videoRequests.get(job.id), { model, prompt: "test video", seconds: 6, images });
     return job;
   }));
 
